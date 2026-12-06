@@ -1152,6 +1152,16 @@ impl<'a> Converter<'a> {
         if required_props.is_empty() && optional_props.is_empty() {
             return Ok("\"{\" space \"}\"".into());
         }
+        // Each optional property after the first is a rule that names the next, so a grammar of more than
+        // `RECURSION_LIMIT` of them could not be loaded anyway (its rules would chain too deep). Refused here, before
+        // the conversion's recursion, and its rules, quadratic in their number, are made.
+        if optional_props.len() > crate::RECURSION_LIMIT as usize {
+            return Err(format!(
+                "JSON schema object has {} optional properties; at most {} are supported",
+                optional_props.len(),
+                crate::RECURSION_LIMIT
+            ));
+        }
         let mut rule = String::from("\"{\" space ");
         for (i, prop) in required_props.iter().enumerate() {
             if i > 0 {

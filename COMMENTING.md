@@ -64,9 +64,9 @@ the code does. Where something is derived rather than stated upstream, say so. N
 When we choose between reasonable options, and no upstream source makes the choice, write it down:
 
 ```rust
-// DECISION: the matcher's table of steps hashes its keys with one multiplication, not the standard library's
-// hasher, whose protection against chosen keys cost most of the time of masking a vocabulary (a million look-ups
-// for 150,000 tokens). The keys are the matcher's own numbers, never input an attacker chooses.
+// DECISION: steps are kept by class of code points, not by code point. A vocabulary has tens of thousands of
+// distinct code points and a set of stacks tells apart a handful of classes, so each set is asked a handful of
+// questions. A table by code point was rejected: the first mask at a set then cost milliseconds.
 ```
 
 Give the reason and the alternative we rejected. A later maintainer can then revisit the decision knowing what was

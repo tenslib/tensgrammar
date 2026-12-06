@@ -60,7 +60,6 @@ pub mod json_schema;
 pub use error::{Error, Result};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 /// The most a repetition may count, and the most rules a repeated part times its count may make (llama.cpp's
@@ -114,6 +113,16 @@ impl Element {
 type Pos = (u32, u32);
 /// One reading of the text so far: the places still to be matched, the next one last.
 type Stack = Vec<Pos>;
+
+/// Takes out every stack that came before in `stacks`, keeping the first of each and the order: what checking each
+/// stack against those before it gives, in time linear in their number rather than quadratic.
+fn keep_first(stacks: &mut Vec<Stack>) {
+    if stacks.len() < 2 {
+        return;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(stacks.len());
+    stacks.retain(|stack| seen.insert(stack.clone()));
+}
 
 /// A grammar, read and checked.
 ///
@@ -561,10 +570,14 @@ impl Grammar {
     ///
     /// # Errors
     ///
-    /// [`Error::Schema`] for a schema that cannot be read or converted.
+    /// [`Error::Schema`] for a schema that cannot be read or converted, or whose grammar cannot be loaded (it asks
+    /// for more than a grammar may hold: thousands of repetitions, rules chained too deep).
     pub fn from_json_schema(schema: &serde_json::Value) -> Result<(Grammar, Vec<String>)> {
         let converted = json_schema::convert(schema)?;
-        Ok((Grammar::parse(&converted.gbnf, None)?, converted.warnings))
+        let grammar = Grammar::parse(&converted.gbnf, None).map_err(|e| {
+            Error::Schema(format!("the grammar made from the JSON schema cannot be used: {}", e.message()))
+        })?;
+        Ok((grammar, converted.warnings))
     }
 
     /// Whether rule `id` can reach itself at its own leftmost place, through rules that may be empty.
@@ -578,6 +591,12 @@ impl Grammar {
     ) -> Result<bool> {
         if in_progress[id] {
             return Ok(true);
+        }
+        // A rule looked through already is not left recursive (it would have been refused), and whether it may be
+        // empty is known. Without this a grammar of a few lines that each name the next twice takes time
+        // exponential in its length (llama.cpp's check has the same flaw).
+        if visited[id] {
+            return Ok(false);
         }
         if depth > RECURSION_LIMIT {
             return Err(refused("rules are chained more than 256 levels deep"));
@@ -615,6 +634,11 @@ impl Grammar {
         in_progress[id] = false;
         visited[id] = true;
         Ok(false)
+    }
+
+    /// Whether the grammar has token elements (`<[id]>`, `<text>`): a token may then be taken by its id.
+    fn token_elements(&self) -> bool {
+        self.rules.iter().flatten().any(|element| element.is_token())
     }
 
     fn element(&self, (rule, index): Pos) -> Element {
@@ -695,7 +719,8 @@ impl Grammar {
     }
 
     /// The stacks `stack` stands for once its top is a terminal (a character set or a token) or it is empty:
-    /// every alternate of every rule on the way is followed. Added to `out`, without duplicates.
+    /// every alternate of every rule on the way is followed. Added to `out`, which may then hold a stack more than
+    /// once: [`keep_first`] takes the copies out when the set is complete.
     fn advance(&self, stack: Stack, out: &mut Vec<Stack>) {
         let mut todo = vec![stack];
         let mut seen: BTreeSet<Stack> = BTreeSet::new();
@@ -704,16 +729,12 @@ impl Grammar {
                 continue;
             }
             let Some(&top) = current.last() else {
-                if !out.contains(&current) {
-                    out.push(current);
-                }
+                out.push(current);
                 continue;
             };
             let element = self.element(top);
             if element.kind != Kind::RuleRef {
-                if !out.contains(&current) {
-                    out.push(current);
-                }
+                out.push(current);
                 continue;
             }
             let after = (top.0, top.1 + 1);
@@ -776,6 +797,7 @@ impl Grammar {
                 break;
             }
         }
+        keep_first(&mut stacks);
         Matcher { grammar: Arc::clone(self), stacks, partial: Partial::default(), tried: Tried::default() }
     }
 
@@ -856,6 +878,24 @@ pub struct Vocabulary {
     /// Each piece's code points and unfinished end when it follows whole characters, which is nearly always.
     decoded: Vec<(Vec<u32>, Partial)>,
     end_of_generation: Vec<bool>,
+    /// A number of its own, by which a matcher knows the vocabulary its kept masks were made for.
+    id: u64,
+    /// The tokens whose text is whole code points (nearly all; not those that end the generation, which are in
+    /// `others`), in the order of their code points, each with how
+    /// many of its first code points it shares with the one before: tokens that begin alike lie together, so a mask
+    /// follows a shared beginning once, and passes over all of them at once where the grammar refuses it.
+    sorted: Vec<(u32, u16)>,
+    /// The code points of the tokens of `sorted`, one after another in that order (read in order by a mask, where
+    /// each token's own list would be a jump through memory), and where each token's begin: one more entry than
+    /// tokens, the last being the end.
+    flat: Vec<u32>,
+    starts: Vec<u32>,
+    /// The first code point of each token of `sorted`: in order, so that the tokens beginning with a class of
+    /// code points the grammar refuses are passed over by a search, not one by one.
+    firsts: Vec<u32>,
+    /// The other tokens that can be allowed, tried one by one: those that end the generation, and those whose text
+    /// ends inside a UTF-8 sequence.
+    others: Vec<u32>,
 }
 
 impl Vocabulary {
@@ -870,7 +910,38 @@ impl Vocabulary {
                 *end = true;
             }
         }
-        Vocabulary { pieces, decoded, end_of_generation: ends }
+        let decoded: Vec<(Vec<u32>, Partial)> = decoded;
+        let (mut sorted, mut others) = (Vec::new(), Vec::new());
+        for (id, (_, tail)) in decoded.iter().enumerate() {
+            let piece = &pieces[id];
+            if ends[id] {
+                others.push(id as u32);
+            } else if piece.is_empty() || piece[0] == 0 || tail.remaining < 0 {
+                // Never allowed.
+            } else if tail.remaining > 0 {
+                others.push(id as u32);
+            } else {
+                sorted.push(id as u32);
+            }
+        }
+        sorted.sort_unstable_by(|&a, &b| decoded[a as usize].0.cmp(&decoded[b as usize].0).then(a.cmp(&b)));
+        let mut before: &[u32] = &[];
+        let (mut flat, mut starts, mut firsts) = (Vec::new(), vec![0u32], Vec::new());
+        let sorted = sorted
+            .into_iter()
+            .map(|id| {
+                let code_points = decoded[id as usize].0.as_slice();
+                let shared = code_points.iter().zip(before).take_while(|(a, b)| a == b).count();
+                before = code_points;
+                flat.extend_from_slice(code_points);
+                starts.push(flat.len() as u32);
+                firsts.push(code_points.first().copied().unwrap_or(0));
+                (id, shared.min(usize::from(u16::MAX)) as u16)
+            })
+            .collect();
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Vocabulary { pieces, decoded, end_of_generation: ends, id, sorted, flat, starts, firsts, others }
     }
 
     /// The text of token `id`; empty for an id outside the vocabulary.
@@ -885,35 +956,39 @@ impl Vocabulary {
 
 /// The sets of stacks reached from a matcher's own by the code points of tokens tried, so that a vocabulary's
 /// tokens, which share their beginnings, are each followed in a few look-ups ([`Matcher::mask`]).
+///
+/// It is kept as the matcher moves on: the set of stacks after a token is very often a set already numbered
+/// (inside a JSON string, every text leads back to one of a few sets), and its steps are then known already. So a
+/// reply's later tokens are masked from the table the earlier ones filled.
+// DECISION: kept across accepted tokens, and dropped whole when it passes `MAX_STATES` sets (a grammar that keeps
+// reaching new sets, such as one that counts) or `MAX_PLACES` places in their stacks (one whose stacks keep
+// growing). It was dropped at every token before 0.2.1, so each token of a reply
+// paid for the vocabulary again.
 #[derive(Debug, Clone, Default)]
 struct Tried {
-    /// Number 0 is the matcher's own set.
+    /// The sets met, by number. Empty until a token is first tried.
     states: Vec<State>,
+    /// The number of the matcher's own set, when `states` is not empty.
+    current: u32,
+    /// The whole vocabulary's mask at a set, a bit a token (set: allowed), once it has been worked out there: by the
+    /// set's number, with the number of logits it was made for. For the vocabulary numbered `vocabulary`.
+    masks: HashMap<u32, (usize, Box<[u64]>)>,
+    vocabulary: u64,
     /// The number of each set, its stacks in order: the same set reached by other text is the same state (inside
     /// a JSON string, every text leads to one of a few sets).
     numbers: HashMap<Vec<Stack>, u32>,
-    /// A state and a code point (the state in the high half) to the state after it, or [`DEAD`].
-    steps: HashMap<u64, u32, BuildHasherDefault<Mixed>>,
+    /// How many places the stacks of all the sets hold together: what the table's size grows with.
+    places: usize,
 }
 
-/// A hasher for [`Tried::steps`], whose keys are single numbers: a multiplication, where the standard hasher's
-/// care against chosen keys cost most of the time of masking a vocabulary (1 million look-ups for 150,000 tokens).
-#[derive(Debug, Clone, Copy, Default)]
-struct Mixed(u64);
-
-impl Hasher for Mixed {
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.write_u64(u64::from(byte));
-        }
-    }
-
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-
-    fn finish(&self) -> u64 {
-        self.0 ^ (self.0 >> 32)
+impl Tried {
+    /// Numbers the set `stacks` (sorted), which is new, as `state`.
+    fn add(&mut self, stacks: Vec<Stack>, state: State) -> u32 {
+        let number = self.states.len() as u32;
+        self.places += stacks.iter().map(|stack| stack.len() + 1).sum::<usize>();
+        self.numbers.insert(stacks, number);
+        self.states.push(state);
+        number
     }
 }
 
@@ -922,19 +997,54 @@ struct State {
     stacks: Vec<Stack>,
     /// Whether a stack's top is a token element: such a stack goes by a token's id, not its text.
     token_tops: bool,
+    /// Where the code points fall into classes that this set cannot tell apart: the first code point of each class,
+    /// in order, the first being 0. The character sets at the tops of the stacks begin and end only at these, so
+    /// two code points of one class are taken, or refused, by the same stacks.
+    // DECISION: steps are kept by class, not by code point. A vocabulary has tens of thousands of distinct code
+    // points and a set of stacks tells apart a handful of classes (inside a JSON string: the quote, the backslash,
+    // the control characters, the rest), so each set is asked a handful of questions, not one for each character.
+    // By code point (before 0.2.1), the first mask at a set cost 2.5 to 40 ms for 150,000 tokens.
+    bounds: Vec<u32>,
+    /// The state after a code point of each class, once worked out: [`UNKNOWN`] before, [`DEAD`] for none.
+    next: Vec<u32>,
 }
 
 /// No stack is left.
 const DEAD: u32 = u32::MAX;
+/// A step not worked out yet.
+const UNKNOWN: u32 = u32::MAX - 1;
+
+/// The most sets of stacks a matcher keeps from one accepted token to the next: with more, it starts its table again
+/// when it moves on. (One mask can number more than this before then.)
+const MAX_STATES: usize = 4096;
+/// The most places the kept sets' stacks may hold together (each a few bytes, held twice): a grammar whose stacks
+/// grow with the text, such as nested arrays a model keeps opening, has few sets but large ones.
+const MAX_PLACES: usize = 1 << 17;
+/// The most masks a matcher keeps (each a bit a token: 19 KB for a vocabulary of 150,000).
+const MAX_MASKS: usize = 512;
 
 /// Where a text is in a grammar: every reading of what has come so far (a set of stacks), and the UTF-8 sequence a
 /// token's text left unfinished.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Matcher {
     grammar: Arc<Grammar>,
     stacks: Vec<Stack>,
     partial: Partial,
     tried: Tried,
+}
+
+/// A copy is at the same place in the grammar. It starts without what the original has worked out about tokens
+/// (its table of states and kept masks, which can be megabytes), so a copy is cheap to make: to try a token on,
+/// for example.
+impl Clone for Matcher {
+    fn clone(&self) -> Self {
+        Matcher {
+            grammar: Arc::clone(&self.grammar),
+            stacks: self.stacks.clone(),
+            partial: self.partial,
+            tried: Tried::default(),
+        }
+    }
 }
 
 impl Matcher {
@@ -969,38 +1079,105 @@ impl Matcher {
         for stack in &self.stacks {
             self.grammar.accept_char(stack, c, &mut next);
         }
+        keep_first(&mut next);
         self.stacks = next;
-        self.tried = Tried::default();
+        self.moved();
+    }
+
+    /// The matcher's set of stacks has changed: finds its number among the sets tried, or gives it one.
+    fn moved(&mut self) {
+        if self.tried.states.is_empty() {
+            return;
+        }
+        if self.tried.states.len() > MAX_STATES || self.tried.places > MAX_PLACES {
+            self.tried = Tried::default();
+            return;
+        }
+        let mut own = self.stacks.clone();
+        own.sort_unstable();
+        self.tried.current = match self.tried.numbers.get(&own) {
+            Some(&number) => number,
+            None => {
+                let state = self.state(own.clone());
+                self.tried.add(own, state)
+            }
+        };
     }
 
     fn state(&self, stacks: Vec<Stack>) -> State {
         let token_tops = stacks.iter().any(|s| s.last().is_some_and(|&top| self.grammar.element(top).is_token()));
-        State { stacks, token_tops }
+        // The ends of every character set at the top of a stack: a single character c is the class c..c+1, a range
+        // lo-hi the class lo..hi+1 (the walk over a set's elements is `Grammar::match_char`'s).
+        let mut bounds = vec![0u32];
+        for &(rule, start) in stacks.iter().filter_map(|stack| stack.last()) {
+            if self.grammar.element((rule, start)).is_token() {
+                continue;
+            }
+            let mut index = start;
+            loop {
+                let element = self.grammar.element((rule, index));
+                let after = self.grammar.element((rule, index + 1));
+                if after.kind == Kind::CharRngUpper {
+                    bounds.extend([element.value, after.value.saturating_add(1)]);
+                    index += 2;
+                } else {
+                    if element.kind != Kind::CharAny {
+                        bounds.extend([element.value, element.value.saturating_add(1)]);
+                    }
+                    index += 1;
+                }
+                if self.grammar.element((rule, index)).kind != Kind::CharAlt {
+                    break;
+                }
+            }
+        }
+        bounds.sort_unstable();
+        bounds.dedup();
+        let next = vec![UNKNOWN; bounds.len()];
+        State { stacks, token_tops, bounds, next }
+    }
+
+    /// Gives the matcher's own set of stacks its number, the first time a token is tried.
+    fn number_own(&mut self) {
+        if self.tried.states.is_empty() {
+            let mut own = self.stacks.clone();
+            own.sort_unstable();
+            let state = self.state(own.clone());
+            self.tried.current = self.tried.add(own, state);
+        }
     }
 
     /// The state after `state` takes the code point `c`.
     fn step(&mut self, state: u32, c: u32) -> u32 {
-        let key = u64::from(state) << 32 | u64::from(c);
-        if let Some(&next) = self.tried.steps.get(&key) {
-            return next;
+        self.step_in_class(state, c).0
+    }
+
+    /// [`Matcher::step`], and where the class of `c` at `state` ends: the first code point after it (2^32 for the
+    /// last class). Every code point from `c` up to there steps to the same state.
+    fn step_in_class(&mut self, state: u32, c: u32) -> (u32, u64) {
+        let at = &self.tried.states[state as usize];
+        // The class of `c`: the last that begins at or before it (the first begins at 0).
+        let class = at.bounds.partition_point(|&bound| bound <= c) - 1;
+        let class_end = at.bounds.get(class + 1).map_or(1 << 32, |&bound| u64::from(bound));
+        if at.next[class] != UNKNOWN {
+            return (at.next[class], class_end);
         }
         let mut stacks = Vec::new();
         for stack in &self.tried.states[state as usize].stacks {
             self.grammar.accept_char(stack, c, &mut stacks);
         }
         stacks.sort_unstable();
+        stacks.dedup();
         let next = match self.tried.numbers.get(&stacks) {
             _ if stacks.is_empty() => DEAD,
             Some(&number) => number,
             None => {
-                let number = self.tried.states.len() as u32;
-                self.tried.numbers.insert(stacks.clone(), number);
-                self.tried.states.push(self.state(stacks));
-                number
+                let state = self.state(stacks.clone());
+                self.tried.add(stacks, state)
             }
         };
-        self.tried.steps.insert(key, next);
-        next
+        self.tried.states[state as usize].next[class] = next;
+        (next, class_end)
     }
 
     /// Whether the token `id` of `vocabulary` may come next.
@@ -1030,14 +1207,8 @@ impl Matcher {
             continued = decode(piece, self.partial);
             (continued.0.as_slice(), continued.1)
         };
-        if self.tried.states.is_empty() {
-            let mut own = self.stacks.clone();
-            own.sort_unstable();
-            self.tried.numbers.insert(own.clone(), 0);
-            let own = self.state(own);
-            self.tried.states.push(own);
-        }
-        let mut state = 0u32;
+        self.number_own();
+        let mut state = self.tried.current;
         for &c in code_points {
             let at = &self.tried.states[state as usize];
             // More of the piece to come, and a token element next: the id decides, whatever the text.
@@ -1071,11 +1242,95 @@ impl Matcher {
     /// Sets the logit of every token that may not come next to negative infinity (`logits[id]` is token `id`'s).
     ///
     /// The same answers as [`Matcher::allows`], for the whole vocabulary at once.
+    ///
+    /// The mask of a set of readings is kept, so a matcher that comes back to a set it has masked before (every
+    /// position inside a string is the same few sets) answers from what it kept.
     pub fn mask(&mut self, vocabulary: &Vocabulary, logits: &mut [f32]) {
+        // A mask is a function of the set of readings and the vocabulary alone, unless a UTF-8 sequence is
+        // unfinished (the tokens' code points then depend on it too): then it is not kept. Nor is it once
+        // `MAX_MASKS` are held.
+        let keep = self.partial.remaining == 0;
+        if keep {
+            if self.tried.vocabulary != vocabulary.id {
+                self.tried.masks.clear();
+                self.tried.vocabulary = vocabulary.id;
+            }
+            if let Some((made_for, bits)) = self.tried.masks.get(&self.tried.current)
+                && !self.tried.states.is_empty()
+                && *made_for == logits.len()
+            {
+                for (id, logit) in logits.iter_mut().enumerate() {
+                    if bits[id / 64] >> (id % 64) & 1 == 0 {
+                        *logit = f32::NEG_INFINITY;
+                    }
+                }
+                return;
+            }
+        }
+        let mut bits = vec![0u64; logits.len().div_ceil(64)].into_boxed_slice();
+        if self.partial.remaining != 0 || self.grammar.token_elements() {
+            // The tokens' code points depend on the unfinished sequence, or a token may be taken by its id: each
+            // token is tried on its own.
+            for id in 0..logits.len() {
+                if self.allows(vocabulary, id as u32) {
+                    bits[id / 64] |= 1 << (id % 64);
+                }
+            }
+        } else {
+            // The tokens in the order of their code points. `states[d]` is the state after the first `d` code
+            // points of the token at hand; a token keeps those of the code points it shares with the one before.
+            // Where a code point is refused (`dead`: its place in the token), every token that shares the
+            // beginning up to and including it is refused with it, without being looked at.
+            self.number_own();
+            let mut states = vec![self.tried.current];
+            let mut dead: Option<usize> = None;
+            let mut index = 0;
+            while index < vocabulary.sorted.len() {
+                let (id, shared) = vocabulary.sorted[index];
+                let shared = usize::from(shared);
+                if let Some(at) = dead {
+                    if shared > at {
+                        index += 1;
+                        continue;
+                    }
+                    dead = None;
+                }
+                states.truncate(shared + 1);
+                let (from, to) = (vocabulary.starts[index] as usize, vocabulary.starts[index + 1] as usize);
+                for (place, &c) in vocabulary.flat[from..to].iter().enumerate().skip(shared) {
+                    let (next, class_end) = self.step_in_class(states[place], c);
+                    if next == DEAD {
+                        dead = Some(place);
+                        if place == 0 {
+                            // Every token that begins with a code point of this class is refused: on to the first
+                            // that begins with a later one.
+                            let later =
+                                vocabulary.firsts[index..].partition_point(|&first| u64::from(first) < class_end);
+                            index += later.max(1) - 1;
+                        }
+                        break;
+                    }
+                    states.push(next);
+                }
+                if dead.is_none() && (id as usize) < logits.len() {
+                    bits[id as usize / 64] |= 1 << (id % 64);
+                }
+                index += 1;
+            }
+            for &id in &vocabulary.others {
+                if (id as usize) < logits.len() && self.allows(vocabulary, id) {
+                    bits[id as usize / 64] |= 1 << (id % 64);
+                }
+            }
+        }
         for (id, logit) in logits.iter_mut().enumerate() {
-            if !self.allows(vocabulary, id as u32) {
+            if bits[id / 64] >> (id % 64) & 1 == 0 {
                 *logit = f32::NEG_INFINITY;
             }
+        }
+        // The matcher's set has a number by now (`tried.current`) unless no token was followed at all.
+        if keep && !self.tried.states.is_empty() && self.tried.masks.len() < MAX_MASKS {
+            self.tried.masks.insert(self.tried.current, (logits.len(), bits));
         }
     }
 
@@ -1090,8 +1345,13 @@ impl Matcher {
     /// # Errors
     ///
     /// [`Error::NotAllowed`] when no reading takes the token, or the token ends the generation where the text is
-    /// not complete: a token that [`Matcher::allows`] refused. The matcher is then left with no readings (nothing
-    /// is allowed); to try a token without that risk, try it on a clone ([`Matcher`] is `Clone`).
+    /// not complete. The matcher is then left with no readings (nothing is allowed); to try a token without that
+    /// risk, try it on a clone ([`Matcher`] is `Clone`).
+    ///
+    /// The two answers differ in a few places, as llama.cpp's do: a token whose text is empty, or holds no whole
+    /// code point (a lone byte that is not UTF-8), is taken here without the matcher moving, though
+    /// [`Matcher::allows`] refuses it; and a token whose text goes on past a token element that excludes ids
+    /// (`!<[5]>`) may be allowed there and refused here.
     // UPSTREAM llama.cpp f6d944f6d5d3 src/llama-grammar.cpp llama_grammar_accept_token.
     pub fn accept(&mut self, vocabulary: &Vocabulary, id: u32) -> Result<()> {
         if vocabulary.ends_generation(id) {
@@ -1135,20 +1395,18 @@ impl Matcher {
                 for stack in &current {
                     self.grammar.accept_char(stack, c, &mut advanced);
                 }
+                keep_first(&mut advanced);
                 current = advanced;
                 if current.is_empty() {
                     break;
                 }
             }
-            for stack in current {
-                if !next.contains(&stack) {
-                    next.push(stack);
-                }
-            }
+            next.extend(current);
         }
+        keep_first(&mut next);
         self.stacks = next;
         self.partial = tail;
-        self.tried = Tried::default();
+        self.moved();
         if self.stacks.is_empty() { Err(unfit()) } else { Ok(()) }
     }
 }

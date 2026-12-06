@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.1
+
+- `Matcher::mask` is about ten times faster on a large vocabulary (150,000 tokens, a JSON schema: a median of 0.25 ms
+  a mask where it was 2.8 ms, 5 ms at the slowest where it was 24 ms). The same tokens are allowed as before.
+  - The grammar is asked about classes of code points it cannot tell apart, not about each code point.
+  - The vocabulary is walked in the order of its tokens' code points, so tokens that share a refused beginning are
+    passed over together.
+  - What a matcher has worked out is kept as it moves on, and the mask of a set of readings it comes back to is
+    answered from what it kept.
+- `Vocabulary::from_pieces` sorts the vocabulary once (some tens of milliseconds for 150,000 tokens).
+- Grammars and schemas from an untrusted caller:
+  - the check for left recursion looks at each rule once (a few lines that each name the next twice took time
+    exponential in their number);
+  - repeated readings are taken out in time near their number, not its square;
+  - an object schema with more optional properties than a grammar can chain (256) is refused before it is converted
+    (ten thousand of them overflowed the stack);
+  - a schema whose grammar cannot be loaded is `Error::Schema`, as documented, not `Error::Invalid`.
+- `Matcher::accept`'s documentation says where it and `Matcher::allows` answer differently, as llama.cpp's do.
+
 ## 0.2.0
 
 The first public release.

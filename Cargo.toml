@@ -1,6 +1,6 @@
 [package]
 name = "tensgrammar"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.99"
 description = "Grammars (GBNF) and JSON schemas that hold a language model's output to a form: which tokens may come next, matched by code point or token, compatible with llama.cpp."

@@ -341,3 +341,111 @@ fn the_mask_and_allows_agree_and_follow_the_text() {
         }
     }
 }
+
+/// The mask against another way to the same answer: a token whose text is whole code points is allowed exactly when
+/// a copy of the matcher takes it (`accept` follows the text through the grammar itself, with no table of states or
+/// classes of code points). Character sets with ranges, negations and single characters, and tokens made of the
+/// characters at their edges, so that a class of code points that began or ended one too early would show.
+#[test]
+fn the_mask_is_what_accepting_each_token_would_say() {
+    let g = grammar(
+        r#"
+        root   ::= item ("," item)* "."
+        item   ::= hex | word | quoted | wide
+        hex    ::= "0x" [0-9a-fA-F]{1,4}
+        word   ::= [g-z] [a-z_]*
+        quoted ::= "\"" ([^"\\\x00-\x1F] | "\\" ["\\nt])* "\""
+        wide   ::= [\u00e0-\u00ff\u4e00-\u4e2d] . [^\u00e9]
+    "#,
+    );
+    // The characters at and beside every edge of those sets.
+    let alphabet = [
+        "0",
+        "9",
+        "/",
+        ":",
+        "a",
+        "f",
+        "g",
+        "z",
+        "`",
+        "{",
+        "A",
+        "F",
+        "G",
+        "@",
+        "x",
+        "_",
+        "\"",
+        "\\",
+        "n",
+        "t",
+        ",",
+        ".",
+        " ",
+        "\u{1f}",
+        "\u{20}",
+        "\u{df}",
+        "\u{e0}",
+        "\u{e9}",
+        "\u{ff}",
+        "\u{100}",
+        "\u{4dff}",
+        "\u{4e00}",
+        "\u{4e2d}",
+        "\u{4e2e}",
+        "\u{1f642}",
+        "\n",
+    ];
+    let mut numbers = Numbers(0xC1A55);
+    let mut pieces = vec![b"<end>".to_vec()];
+    for symbol in alphabet {
+        pieces.push(symbol.as_bytes().to_vec());
+    }
+    for _ in 0..600 {
+        let len = 2 + numbers.next(3) as usize;
+        let text: String = (0..len).map(|_| alphabet[numbers.next(alphabet.len() as u64) as usize]).collect();
+        pieces.push(text.into_bytes());
+    }
+    let v = Vocabulary::from_pieces(pieces.clone(), &[0]);
+    let mut compared = 0;
+    for walk in 0..12 {
+        let mut m = g.matcher();
+        for _ in 0..30 {
+            let mut logits = vec![0.0f32; pieces.len()];
+            m.mask(&v, &mut logits);
+            let mut allowed = Vec::new();
+            for id in 0..pieces.len() as u32 {
+                let masked = logits[id as usize] == 0.0;
+                let taken = m.clone().accept(&v, id).is_ok();
+                assert_eq!(
+                    masked,
+                    taken,
+                    "walk {walk}: token {id} {:?}",
+                    String::from_utf8_lossy(&pieces[id as usize])
+                );
+                if masked {
+                    allowed.push(id);
+                }
+                compared += 1;
+            }
+            if allowed.is_empty() {
+                break;
+            }
+            let id = allowed[numbers.next(allowed.len() as u64) as usize];
+            m.accept(&v, id).unwrap();
+            if id == 0 {
+                break;
+            }
+            // The same again from a copy, which starts with nothing kept: what a matcher keeps from earlier tokens
+            // changes no answer.
+            let mut fresh = m.clone();
+            let mut again = vec![0.0f32; pieces.len()];
+            fresh.mask(&v, &mut again);
+            let mut kept = vec![0.0f32; pieces.len()];
+            m.mask(&v, &mut kept);
+            assert_eq!(kept, again, "walk {walk}");
+        }
+    }
+    assert!(compared > 30_000, "{compared} tokens compared");
+}
