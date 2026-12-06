@@ -1,0 +1,25 @@
+[package]
+name = "tensgrammar"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Grammars (GBNF) and JSON schemas that hold a language model's output to a form: which tokens may come next, matched by code point or token, compatible with llama.cpp."
+license = "MIT OR Apache-2.0"
+authors = ["Nick Reynolds (goldnode)"]
+repository = "https://github.com/tenslib/tensgrammar"
+keywords = ["grammar", "gbnf", "json-schema", "llm", "constrained-decoding"]
+categories = ["parser-implementations", "text-processing"]
+readme = "README.md"
+
+[dependencies]
+# JSON schemas. preserve_order: an object's keys in the order written, as llama.cpp's
+# converter walks them.
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
+
+[lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
