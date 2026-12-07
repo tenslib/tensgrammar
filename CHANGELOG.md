@@ -1,11 +1,13 @@
 # Changelog
 
-## 0.2.2
+## 0.2.3
 
+- A JSON schema whose minimum is above its maximum (`minItems` and `maxItems`, `minLength` and `maxLength`, `{m,n}`
+  in a pattern) asks for exactly the minimum, where it gave a grammar that did not load or was wrong.
 - `Matcher::allows` and `Matcher::mask` no longer let through a token that `Matcher::accept` then refuses, so a
   server that samples from the mask cannot fail on the token it drew. A token element (`<[id]>`, `!<[id]>`) takes a
   token only where the token begins: a token whose text runs on past one is refused by both (`allows` let it through
-  before, as llama.cpp does).
+  before).
 - A token that only token elements take, by its id, no longer leaves the end of its text (an unfinished UTF-8
   sequence) waiting for the next token: no reading read that text.
 - The elements a grammar's repetitions copy have a budget of about 4 million (32 MiB): a short grammar that repeated

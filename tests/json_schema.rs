@@ -104,6 +104,19 @@ fn arrays_and_tuples() {
     );
 }
 
+/// A schema whose minimum is above its maximum asks for exactly the minimum: items, characters, and a pattern's
+/// `{m,n}`.
+#[test]
+fn a_maximum_below_the_minimum_is_the_minimum() {
+    takes(
+        json!({"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 1}),
+        &["[1,2,3]"],
+        &["[1]", "[1,2]", "[1,2,3,4]"],
+    );
+    takes(json!({"type": "string", "minLength": 3, "maxLength": 1}), &[r#""abc""#], &[r#""a""#, r#""abcd""#]);
+    takes(json!({"type": "string", "pattern": "^a{3,1}$"}), &[r#""aaa""#], &[r#""a""#, r#""aaaa""#]);
+}
+
 #[test]
 fn choices_and_values() {
     takes(json!({"enum": ["red", "green", 3, null]}), &[r#""red""#, r#""green""#, "3", "null"], &[r#""blue""#, "4"]);

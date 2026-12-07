@@ -414,8 +414,11 @@ fn is_reserved(name: &str) -> bool {
     name == "root" || builtin(name).is_some()
 }
 
-/// `item` between `min` and `max` times (`i32::MAX`: any number), with `separator` between two when it is given.
+/// `item` between `min` and `max` times (`i32::MAX`: any number), with `separator` between two when it is given. A
+/// maximum below the minimum is read as the minimum: exactly `min` times.
 fn repetition(item: &str, min: i32, max: i32, separator: &str) -> String {
+    // UPSTREAM llama.cpp a9d9b7e28652 common/json-schema-to-grammar.cpp build_repetition (max_items = min_items)
+    let max = max.max(min);
     let has_max = max != i32::MAX;
     if max == 0 {
         return String::new();
