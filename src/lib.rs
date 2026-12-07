@@ -13,8 +13,7 @@
 //!        the text is complete when some stack is empty (root has ended)
 //! ```
 //!
-//! GBNF is the grammar language of llama.cpp. A grammar or schema written for llama.cpp allows the same text and the
-//! same tokens here.
+//! GBNF is a grammar notation for holding a language model's output to a form. This crate reads it as follows.
 //!
 //! - **The language**: rules `name ::= alternates`, where an alternate is a sequence of literals (`"..."`),
 //!   character classes (`[a-z]`, `[^...]`), any character (`.`), rule names, groups (`(...)`), tokens (`<[id]>`,
@@ -62,13 +61,21 @@ pub use error::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-/// The most a repetition may count, and the most rules a repeated part times its count may make (llama.cpp's
-/// `MAX_REPETITION_THRESHOLD`). A maximum above it is read as no maximum.
+/// The most a repetition may count, and the most rules a repeated part times its count may make. A maximum above
+/// it is read as no maximum.
+// As llama.cpp's `MAX_REPETITION_THRESHOLD`.
 const MAX_REPETITION: u64 = 2000;
-/// How deep groups may nest and rules chain (llama.cpp's `GRAMMAR_RECURSIVE_LIMIT`).
+
+/// The most elements the repetitions of a grammar may copy, all together: about 32 MiB. The repetition count alone
+/// bounds the copies of each part, not their size, so a short grammar could otherwise repeat a long literal into
+/// hundreds of megabytes (an 8 KB literal `{2000}` made 16 million elements).
+const MAX_COPIED: u64 = 1 << 22;
+/// How deep groups may nest and rules chain.
+// As llama.cpp's `GRAMMAR_RECURSIVE_LIMIT`.
 const RECURSION_LIMIT: u32 = 256;
 
-/// What an element of a rule is (llama.cpp's `llama_gretype`).
+/// What an element of a rule is.
+// As llama.cpp's `llama_gretype`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Kind {
     /// The end of a rule.
@@ -142,12 +149,15 @@ fn not_allowed(detail: String) -> Error {
     Error::NotAllowed(detail)
 }
 
-/// The text of a grammar being read (llama.cpp's `llama_grammar_parser`): a byte at a time, 0 past the end.
+/// The text of a grammar being read: a byte at a time, 0 past the end.
+// As llama.cpp's `llama_grammar_parser`.
 struct Parser<'a> {
     src: &'a [u8],
     tokenizer: Option<&'a dyn TokenText>,
     symbols: BTreeMap<String, u32>,
     rules: Vec<Vec<Element>>,
+    /// The elements repetitions have copied so far ([`MAX_COPIED`]).
+    copied: u64,
 }
 
 impl Parser<'_> {
@@ -337,6 +347,14 @@ impl Parser<'_> {
         if *rules_before * total > MAX_REPETITION {
             return Err(refused(
                 "a repetition makes more than 2000 rules: fewer repetitions, or a simpler repeated part",
+            ));
+        }
+        // Each copy of the repeated part is `previous.len()` elements, and up to `total` copies are made (a nested
+        // optional copy adds three elements of its own).
+        self.copied = self.copied.saturating_add((previous.len() as u64 + 3).saturating_mul(total));
+        if self.copied > MAX_COPIED {
+            return Err(refused(
+                "the repetitions copy more than 4194304 elements in all: fewer repetitions, or a shorter repeated part",
             ));
         }
         if min == 0 {
@@ -532,7 +550,8 @@ impl Grammar {
     ///
     /// [`Error::Invalid`] for text that is not a grammar, or one that does not load (see the crate's documentation).
     pub fn parse(text: &str, tokenizer: Option<&dyn TokenText>) -> Result<Grammar> {
-        let mut parser = Parser { src: text.as_bytes(), tokenizer, symbols: BTreeMap::new(), rules: Vec::new() };
+        let mut parser =
+            Parser { src: text.as_bytes(), tokenizer, symbols: BTreeMap::new(), rules: Vec::new(), copied: 0 };
         let mut pos = parser.space(0, true);
         while parser.at(pos) != 0 {
             pos = parser.rule(pos)?;
@@ -675,8 +694,8 @@ impl Grammar {
     ///
     /// The code points the sequence could still become form a range. A set holds the sequence when the range
     /// overlaps it; a negated set, only when the range holds nothing it excludes, so a beginning that could become
-    /// an excluded character is refused even when it could also become an allowed one (llama.cpp's
-    /// `llama_grammar_match_partial_char`).
+    /// an excluded character is refused even when it could also become an allowed one.
+    // As llama.cpp's `llama_grammar_match_partial_char`.
     fn match_partial(&self, pos: Pos, partial: Partial) -> bool {
         let first = self.element(pos);
         let positive = matches!(first.kind, Kind::Char | Kind::CharAny);
@@ -827,9 +846,10 @@ struct Partial {
     remaining: i32,
 }
 
-/// The code points of `bytes`, which continue `partial`, and the sequence left unfinished at their end.
-/// (llama.cpp's `decode_utf8`: bytes that are not UTF-8 give no code points and a `remaining` below 0; the text
-/// ends at a zero byte, as a C string does.)
+/// The code points of `bytes`, which continue `partial`, and the sequence left unfinished at their end. Bytes
+/// that are not UTF-8 give no code points and a `remaining` below 0; the text ends at a zero byte, as a C string
+/// does.
+// As llama.cpp's `decode_utf8`.
 fn decode(bytes: &[u8], partial: Partial) -> (Vec<u32>, Partial) {
     // The bytes after its first that a sequence has, by the high four bits of the first; -1 for a continuation
     // byte where a first byte should be.
@@ -1186,7 +1206,8 @@ impl Matcher {
     /// or begins with a zero byte may not come. Any other may when some reading takes each whole code point of its
     /// text in turn and then, if the text ends inside a UTF-8 sequence, is at a character set that some completion
     /// of the sequence could be in. A reading that comes to its end before the text does refuses the token. A token
-    /// element takes a token by its id, whatever its text.
+    /// element takes a token by its id, whatever its text, where the token begins; a reading that comes to a token
+    /// element partway through a token's text refuses it, as [`Matcher::accept`] does.
     ///
     // UPSTREAM llama.cpp f6d944f6d5d3 src/llama-grammar.cpp llama_grammar_reject_candidates narrows the candidates
     // stack by stack; this follows each token through the set of stacks, which keeps the same tokens: a token is kept
@@ -1194,6 +1215,12 @@ impl Matcher {
     pub fn allows(&mut self, vocabulary: &Vocabulary, id: u32) -> bool {
         if vocabulary.ends_generation(id) {
             return self.complete();
+        }
+        // A token element at the top of a reading takes the token by its id, whatever its text (even none).
+        self.number_own();
+        let at = &self.tried.states[self.tried.current as usize];
+        if at.token_tops && at.stacks.iter().any(|stack| self.token_top_takes(stack, id)) {
+            return true;
         }
         let piece = vocabulary.piece(id);
         if piece.is_empty() || piece[0] == 0 {
@@ -1207,14 +1234,8 @@ impl Matcher {
             continued = decode(piece, self.partial);
             (continued.0.as_slice(), continued.1)
         };
-        self.number_own();
         let mut state = self.tried.current;
         for &c in code_points {
-            let at = &self.tried.states[state as usize];
-            // More of the piece to come, and a token element next: the id decides, whatever the text.
-            if at.token_tops && at.stacks.iter().any(|stack| self.token_top_takes(stack, id)) {
-                return true;
-            }
             state = self.step(state, c);
             if state == DEAD {
                 return false;
@@ -1348,10 +1369,10 @@ impl Matcher {
     /// not complete. The matcher is then left with no readings (nothing is allowed); to try a token without that
     /// risk, try it on a clone ([`Matcher`] is `Clone`).
     ///
-    /// The two answers differ in a few places, as llama.cpp's do: a token whose text is empty, or holds no whole
-    /// code point (a lone byte that is not UTF-8), is taken here without the matcher moving, though
-    /// [`Matcher::allows`] refuses it; and a token whose text goes on past a token element that excludes ids
-    /// (`!<[5]>`) may be allowed there and refused here.
+    /// The two answers differ in one place: a token whose text is empty, or holds no whole code point (a lone
+    /// byte that is not UTF-8), is taken here without the matcher moving, though [`Matcher::allows`] refuses it
+    /// (unless a token element takes it by its id, which both do).
+    // llama.cpp's two answers differ in the same place.
     // UPSTREAM llama.cpp f6d944f6d5d3 src/llama-grammar.cpp llama_grammar_accept_token.
     pub fn accept(&mut self, vocabulary: &Vocabulary, id: u32) -> Result<()> {
         if vocabulary.ends_generation(id) {
@@ -1377,6 +1398,9 @@ impl Matcher {
             || not_allowed(format!("the token {id} ({:?}) does not fit the grammar", String::from_utf8_lossy(piece)));
         let (code_points, tail) = decode(piece, self.partial);
         let mut next: Vec<Stack> = Vec::with_capacity(self.stacks.len());
+        // Whether some reading took the token as text: only then is an unfinished UTF-8 sequence at its end carried
+        // to the next token. A token that token elements alone take by its id leaves no text behind.
+        let mut read_as_text = false;
         for stack in &self.stacks {
             let Some(&top) = stack.last() else { continue };
             if self.grammar.element(top).is_token() {
@@ -1401,11 +1425,12 @@ impl Matcher {
                     break;
                 }
             }
+            read_as_text |= !current.is_empty();
             next.extend(current);
         }
         keep_first(&mut next);
         self.stacks = next;
-        self.partial = tail;
+        self.partial = if read_as_text { tail } else { Partial::default() };
         self.moved();
         if self.stacks.is_empty() { Err(unfit()) } else { Ok(()) }
     }
@@ -1419,7 +1444,8 @@ mod tests {
         Arc::new(Grammar::parse(text, None).unwrap())
     }
 
-    /// What does not load says why, and the limits are llama.cpp's.
+    /// What does not load says why.
+    // The limits are llama.cpp's.
     #[test]
     fn grammars_that_do_not_load_say_why() {
         let why = |text: &str| Grammar::parse(text, None).unwrap_err().to_string();
@@ -1434,6 +1460,13 @@ mod tests {
         assert!(why("root ::= \"\\x4\"").contains("hex digits"));
         assert!(why("root ::= \"a\"{2001}").contains("2000"));
         assert!(why("root ::= [a-z]{50}{50}").contains("2000"));
+        // A long literal repeated 2000 times would copy 16 million elements; the copies have a budget of their own.
+        let long = format!("root ::= \"{}\"{{2000}}", "x".repeat(8192));
+        let started = std::time::Instant::now();
+        assert!(why(&long).contains("4194304"), "{}", why(&long));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // A string of a JSON schema's longest kind stays well inside it.
+        assert!(Grammar::parse("root ::= [^\"]{0,2000}", None).is_ok());
         assert!(why("root ::= <think>").contains("no vocabulary"));
         assert!(why("root ::= \"a\" )").contains("expecting a newline"));
         assert!(why("root ::= *").contains("nothing to repeat"));
@@ -1504,5 +1537,46 @@ mod tests {
         let kept: Vec<usize> = (0..logits.len()).filter(|&i| logits[i] == 1.0).collect();
         assert_eq!(kept, [1, 2, 6]);
         assert!(logits.iter().all(|&l| l == 1.0 || l == f32::NEG_INFINITY));
+    }
+
+    /// Where a grammar has token elements, `allows` and `accept` give the same answer for every token at every step
+    /// (but for the one documented difference, a text with no whole code point). A token whose text goes on past a
+    /// token element is refused by both: the element takes whole tokens only, where they begin.
+    #[test]
+    fn allows_and_accept_agree_at_token_elements() {
+        let pieces: Vec<&[u8]> = vec![b"</s>", b"x", b"xy", b"y", b"z", b"tok", b"x\xC3", b"\xA9", b"zz", b"yz"];
+        let v = Vocabulary::from_pieces(pieces.iter().map(|p| p.to_vec()).collect(), &[0]);
+        for text in
+            ["root ::= \"x\" !<[5]> \"z\"", "root ::= \"x\" <[5]> \"z\"", "root ::= (\"x\" | <[3]>) !<[1]>* \"z\""]
+        {
+            let g = grammar(text);
+            // Follow every token that is allowed, two steps deep, checking each answer on the way.
+            let mut todo = vec![(g.matcher(), 0, Vec::<u32>::new())];
+            while let Some((mut m, depth, path)) = todo.pop() {
+                for id in 0..pieces.len() as u32 {
+                    let allowed = m.allows(&v, id);
+                    let mut taken = m.clone();
+                    let accepted = taken.accept(&v, id).is_ok();
+                    // What allows lets through, accept must take (a server samples from the mask). Where the text
+                    // decodes cleanly in the matcher's state (whole code points, nothing left unfinished), the two
+                    // answers are the same.
+                    let name = String::from_utf8_lossy(pieces[id as usize]);
+                    assert!(!allowed || accepted, "{text}: after {path:?}, token {id} {name:?} allowed, refused");
+                    let (code_points, tail) = decode(pieces[id as usize], m.partial);
+                    if id == 0 || (!code_points.is_empty() && tail.remaining == 0) {
+                        assert_eq!(allowed, accepted, "{text}: after {path:?}, token {id} {name:?}");
+                    }
+                    if accepted && depth < 2 && id != 0 {
+                        todo.push((taken, depth + 1, [path.clone(), vec![id]].concat()));
+                    }
+                }
+            }
+        }
+        // The case that used to differ: "xy" goes on past the token element after "x".
+        let g = grammar("root ::= \"x\" !<[5]> \"z\"");
+        let mut m = g.matcher();
+        assert!(!m.allows(&v, 2) && m.clone().accept(&v, 2).is_err());
+        m.accept(&v, 1).unwrap();
+        assert!(m.allows(&v, 2) && !m.allows(&v, 5));
     }
 }

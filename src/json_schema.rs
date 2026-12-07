@@ -30,9 +30,9 @@
 //! `pattern` that is not anchored, or uses what the converter does not support, is a warning
 //! ([`SchemaGrammar::warnings`]) and the string then takes any text.
 //!
-//! The JSON is written as llama.cpp's converter writes it, rule for rule: white space may follow `{`, `[`, `:` and
-//! `,` and precede `}` and `]` (nothing, one space, or one or two newlines and up to 20 spaces or tabs), but not
-//! follow a whole value; strings have JSON's escapes but `\/`; a `time` needs its zone. Objects list their required
+//! The JSON is written this way: white space may follow `{`, `[`, `:` and `,` and precede `}` and `]` (nothing, one
+//! space, or one or two newlines and up to 20 spaces or tabs), but not follow a whole value; strings have JSON's
+//! escapes but `\/`; a `time` needs its zone. Objects list their required
 //! properties first, then the optional ones, each in the order the schema writes them (serde_json's
 //! `preserve_order`, which this crate turns on).
 //!
@@ -52,8 +52,8 @@ use serde_json::Value;
 
 use crate::{Error, Result};
 
-/// UPSTREAM llama.cpp f6d944f6d5d3 common/common.h 34, `COMMON_RECURSIVE_LIMIT`: how deep a schema, a chain of
-/// `$ref`s or a pattern's groups may nest.
+/// How deep a schema, a chain of `$ref`s or a pattern's groups may nest.
+// UPSTREAM llama.cpp f6d944f6d5d3 common/common.h 34, `COMMON_RECURSIVE_LIMIT`.
 const RECURSIVE_LIMIT: usize = 128;
 
 /// A string's `format`, of those that become grammars.
@@ -66,7 +66,8 @@ enum Format {
     Uuid,
 }
 
-/// A schema as read: what kind of value it allows (llama.cpp's `common_chat_schema` nodes).
+/// A schema as read: what kind of value it allows.
+// As llama.cpp's `common_chat_schema` nodes.
 #[derive(Debug, Clone)]
 enum Node {
     /// Any JSON value.
@@ -107,7 +108,8 @@ enum Node {
     },
 }
 
-/// An error's text, as llama.cpp words it.
+/// An error's text.
+// Worded as llama.cpp words it.
 type Fallible<T> = std::result::Result<T, String>;
 
 fn fail<T>(path: &str, message: impl AsRef<str>) -> Fallible<T> {
@@ -118,8 +120,8 @@ fn too_deep<T>() -> Fallible<T> {
     Err(format!("JSON schema is nested more than {RECURSIVE_LIMIT} levels deep"))
 }
 
-/// Reads a schema document into nodes, the keywords of the module's documentation (llama.cpp's
-/// `common_chat_schema_builder`).
+/// Reads a schema document into nodes, the keywords of the module's documentation.
+// As llama.cpp's `common_chat_schema_builder`.
 struct Reader<'a> {
     root: &'a Value,
     /// The targets of the `$ref`s met, by the reference's text.
@@ -356,17 +358,18 @@ impl<'a> Reader<'a> {
 }
 
 /// The white space allowed between tokens of JSON: nothing, one space, or one or two newlines followed by up to 20
-/// spaces or tabs (llama.cpp's `SPACE_RULE`).
+/// spaces or tabs.
+// As llama.cpp's `SPACE_RULE`.
 const SPACE_RULE: &str = r#"| " " | "\n"{1,2} [ \t]{0,20}"#;
 
-/// The built-in rule of this name: its text, and the built-in rules it uses (llama.cpp's `PRIMITIVE_RULES` and
-/// `STRING_FORMAT_RULES`).
+/// The built-in rule of this name: its text, and the built-in rules it uses.
 ///
-/// They are llama.cpp's, so that grammars match: `boolean`, `null`; `integral-part` is 0, or 1-9 then up to 15
+/// The rules: `boolean`, `null`; `integral-part` is 0, or 1-9 then up to 15
 /// digits; `decimal-part` 1 to 16 digits; `number` an optional `-`, an integral part, an optional `.` and decimal
 /// part, an optional exponent (`[eE][-+]?` and an integral part); `integer`; `string` is `"`, characters, `"`, where
 /// a character is any code point but `"`, `\\`, 0x7F and 0x00-0x1F, or a JSON escape; `value`, `object` and `array`
 /// for any JSON; `date`, `time`, `date-time` and `uuid` for those formats.
+// As llama.cpp's `PRIMITIVE_RULES` and `STRING_FORMAT_RULES`, so that grammars match.
 fn builtin(name: &str) -> Option<(&'static str, &'static [&'static str])> {
     Some(match name {
         "boolean" => (r#"("true" | "false")"#, &[]),
@@ -514,10 +517,9 @@ fn uniform_range(out: &mut String, from: &str, to: &str) {
     out.push(')');
 }
 
-/// The integers from `min` to `max` (`i64::MIN` and `i64::MAX`: no bound), as alternatives of digit ranges.
-///
-/// UPSTREAM llama.cpp f6d944f6d5d3 common/json-schema-to-grammar.cpp `build_min_max_int`, step for step: a bound
-/// becomes alternatives of digit ranges, so the grammar holds the value without arithmetic.
+/// The integers from `min` to `max` (`i64::MIN` and `i64::MAX`: no bound), as alternatives of digit ranges, so
+/// the grammar holds the value without arithmetic.
+// UPSTREAM llama.cpp f6d944f6d5d3 common/json-schema-to-grammar.cpp `build_min_max_int`, step for step.
 fn min_max_int(min: i64, max: i64, out: &mut String, decimals_left: i64, top_level: bool) -> Fallible<()> {
     let (has_min, has_max) = (min != i64::MIN, max != i64::MAX);
     let mut min = min;
@@ -621,6 +623,9 @@ pub fn format_literal(literal: &str) -> String {
             '\n' => out.push_str("\\n"),
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            // The grammar's reader takes a zero byte for the end of the text, so a literal holding one is written
+            // with an escape.
+            '\0' => out.push_str("\\x00"),
             c => out.push(c),
         }
     }
@@ -696,7 +701,8 @@ fn to_rule((text, is_literal): &Piece) -> String {
     if *is_literal { format!("\"{text}\"") } else { text.clone() }
 }
 
-/// A pattern being turned into a rule (the state of llama.cpp's `_pattern_to_rule`).
+/// A pattern being turned into a rule.
+// The state of llama.cpp's `_pattern_to_rule`.
 struct Pattern<'p> {
     chars: Vec<char>,
     i: usize,
@@ -773,7 +779,8 @@ impl<'n> Merged<'n> {
     }
 }
 
-/// Turns schema nodes into rules (llama.cpp's `common_chat_schema_converter`).
+/// Turns schema nodes into rules.
+// As llama.cpp's `common_chat_schema_converter`.
 struct Converter<'a> {
     refs: &'a BTreeMap<String, Node>,
     /// The rules, by name: written out in the order of their names.
@@ -858,7 +865,8 @@ impl<'a> Converter<'a> {
         Ok(self.add_rule(name, &format!("\"\\\"\" ({rule}) \"\\\"\"")))
     }
 
-    /// The sequence of a pattern from where `p` is to the end of its group (llama.cpp's `transform`).
+    /// The sequence of a pattern from where `p` is to the end of its group.
+    // As llama.cpp's `transform`.
     fn pattern_sequence(&mut self, p: &mut Pattern) -> std::result::Result<Piece, PatternError> {
         use PatternError::{Invalid, Unsupported};
         // Joins the sequence, consecutive literals as one.
@@ -919,6 +927,10 @@ impl<'a> Converter<'a> {
                             }
                             class.extend(&p.chars[p.i..p.i + escape]);
                             p.i += escape;
+                        } else if p.chars[p.i] == '\0' {
+                            // The grammar's reader takes a zero byte for the end of the text: written as an escape.
+                            class.push_str("\\x00");
+                            p.i += 1;
                         } else {
                             class.push(p.chars[p.i]);
                             p.i += 1;
@@ -964,6 +976,10 @@ impl<'a> Converter<'a> {
                         ),
                         _ => return Err(Unsupported("wrong number of values in curly brackets".into())),
                     };
+                    // A count below 0 is no count (it once became `{-1,-1}`, a grammar that does not load).
+                    if min < 0 || max < 0 {
+                        return Err(Unsupported(format!("a negative count in curly brackets: {{{inner}}}")));
+                    }
                     let Some(last) = seq.last_mut() else { return Err(Invalid("nothing to repeat".into())) };
                     let item = if last.1 {
                         format!("\"{}\"", last.0)
@@ -1002,6 +1018,10 @@ impl<'a> Converter<'a> {
                             }
                         } else if at == '"' {
                             literal.push_str("\\\"");
+                            p.i += 1;
+                        } else if at == '\0' {
+                            // As in a class: a zero byte is written as an escape.
+                            literal.push_str("\\x00");
                             p.i += 1;
                         } else if !NON_LITERAL.contains(&at)
                             && (p.i == length - 1
@@ -1190,7 +1210,8 @@ impl<'a> Converter<'a> {
     }
 
     /// The optional properties `keys` in their order, each there or not, once the first is there or (if
-    /// `first_is_optional`) may be (llama.cpp's `get_recursive_refs`). `*` stands for any other property.
+    /// `first_is_optional`) may be. `*` stands for any other property.
+    // As llama.cpp's `get_recursive_refs`.
     fn optional_from(
         &mut self,
         keys: &[String],
@@ -1385,8 +1406,8 @@ pub struct SchemaGrammar {
     pub warnings: Vec<String>,
 }
 
-/// Whether `node` allows a JSON string (llama.cpp's `common_chat_schema::may_be_string`). A `$ref` that leads
-/// back to itself is taken as not a string, to be safe.
+/// Whether `node` allows a JSON string. A `$ref` that leads back to itself is taken as not a string, to be safe.
+// As llama.cpp's `common_chat_schema::may_be_string`.
 fn node_may_be_string(node: &Node, refs: &BTreeMap<String, Node>, visiting: &mut Vec<String>) -> bool {
     match node {
         Node::String { .. } => true,

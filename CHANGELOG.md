@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.2
+
+- `Matcher::allows` and `Matcher::mask` no longer let through a token that `Matcher::accept` then refuses, so a
+  server that samples from the mask cannot fail on the token it drew. A token element (`<[id]>`, `!<[id]>`) takes a
+  token only where the token begins: a token whose text runs on past one is refused by both (`allows` let it through
+  before, as llama.cpp does).
+- A token that only token elements take, by its id, no longer leaves the end of its text (an unfinished UTF-8
+  sequence) waiting for the next token: no reading read that text.
+- The elements a grammar's repetitions copy have a budget of about 4 million (32 MiB): a short grammar that repeated
+  a long literal 2000 times took hundreds of megabytes; it is now refused with the reason.
+- The JSON-schema converter: a pattern's negative count (`a{-1}`) is refused with a warning that says so (it made a
+  grammar that did not load), and a zero byte in a pattern is written as `\x00` (the grammar's reader took it for the
+  end of the text).
+- The documentation describes the library in its own terms.
+
 ## 0.2.1
 
 - `Matcher::mask` is about ten times faster on a large vocabulary (150,000 tokens, a JSON schema: a median of 0.25 ms

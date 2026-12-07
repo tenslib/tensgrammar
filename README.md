@@ -49,13 +49,13 @@ no, instead gives the position where the text stops fitting.)
 
 ## Compatibility
 
-GBNF is the grammar language of llama.cpp, and tensgrammar gives the same results: a grammar allows the same text and
-the same tokens, and a JSON schema converts to the same grammar, so grammars and schemas written for llama.cpp work
-unchanged. NOTICE.md credits the code this follows.
+GBNF is a grammar notation for holding a language model's output to a form. tensgrammar gives the results of
+llama.cpp, where the notation began: a grammar allows the same text and the same tokens, and a JSON schema converts
+to the same grammar, so existing grammars and schemas work unchanged. NOTICE.md credits the code this follows.
 
 ## Alternatives
 
-If you do not need GBNF or llama.cpp's results, [llguidance](https://github.com/guidance-ai/llguidance) is a mature
+If you do not need GBNF or these exact results, [llguidance](https://github.com/guidance-ai/llguidance) is a mature
 Rust engine with its own Lark-style grammars, regular expressions and JSON schemas, and
 [XGrammar](https://github.com/mlc-ai/xgrammar) is a C++ engine with Rust bindings.
 

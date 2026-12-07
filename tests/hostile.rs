@@ -62,3 +62,16 @@ fn a_schema_whose_grammar_cannot_load_is_a_schema_error() {
         assert!(matches!(Grammar::from_json_schema(&schema), Err(Error::Schema(_))), "{schema}");
     }
 }
+
+/// A pattern with a negative count is refused with its reason (it once became a grammar that did not load), and a
+/// pattern holding a zero byte makes a grammar that loads (the byte is written with an escape).
+#[test]
+fn negative_counts_and_zero_bytes_in_patterns() {
+    // An unsupported pattern leaves the string free, with a warning that says why.
+    let (_, warnings) = Grammar::from_json_schema(&json!({"type": "string", "pattern": "^a{-1}$"})).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("negative count")), "{warnings:?}");
+    for pattern in [format!("^a{}b$", char::from(0)), format!("^[a{}]+$", char::from(0))] {
+        let made = Grammar::from_json_schema(&json!({"type": "string", "pattern": pattern}));
+        assert!(made.is_ok(), "{:?}", made.err());
+    }
+}
