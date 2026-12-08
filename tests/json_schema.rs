@@ -258,3 +258,38 @@ fn the_grammar_text_is_the_same_each_time() {
     assert_eq!(g.check(r#"{"b":"x","a":1}"#), Ok(()));
     assert!(g.check(r#"{"a":1,"b":"x"}"#).is_err());
 }
+
+/// A boolean schema stands wherever a schema may: `true` takes any value, as `{}` does; `false` takes nothing, which a
+/// grammar cannot say, so it is refused.
+#[test]
+fn boolean_schemas() {
+    takes(json!(true), &["1", r#""x""#, "[]", r#"{"k":null}"#], &[]);
+    takes(
+        json!({"type": "object", "properties": {"a": true}, "required": ["a"]}),
+        &[r#"{"a":[1]}"#, r#"{"a":"x"}"#],
+        &["{}"],
+    );
+    takes(json!({"type": "array", "items": true}), &["[]", r#"[1,"x",null]"#], &["{}"]);
+    takes(json!({"anyOf": [true, {"type": "integer"}]}), &["5", r#""five""#], &[]);
+    for schema in
+        [json!(false), json!({"type": "object", "properties": {"a": false}}), json!({"type": "array", "items": false})]
+    {
+        match Grammar::from_json_schema(&schema) {
+            Err(Error::Schema(message)) => assert!(message.contains("false schema"), "{schema}: {message}"),
+            other => panic!("{schema} should be refused: {other:?}"),
+        }
+    }
+}
+
+/// oneOf or anyOf beside properties: the alternatives are left out, and the schema is its object of those properties.
+#[test]
+fn alternatives_beside_properties_are_left_out() {
+    for keyword in ["oneOf", "anyOf"] {
+        takes(
+            json!({"type": "object", "properties": {"a": {"type": "integer"}},
+                   keyword: [{"required": ["a"]}, {"properties": {"b": {"type": "string"}}}]}),
+            &["{}", r#"{"a":1}"#],
+            &[r#""s""#, r#"{"b":"x"}"#],
+        );
+    }
+}

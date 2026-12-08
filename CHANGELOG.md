@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.4
+
+- The JSON-schema converter takes a boolean schema wherever a schema may stand (a property, `items`, a member of
+  `prefixItems`, `anyOf` or `oneOf`, a `$defs` entry, the root): `true` takes any value, as `{}` does; `false`, which
+  takes nothing, is refused with a message saying so (it was refused as "schema must be an object").
+- `oneOf` or `anyOf` beside `properties` is left out, and the schema is read as its object of those properties (it
+  was read as the alternatives alone, which dropped the properties).
+
 ## 0.2.3
 
 - A JSON schema whose minimum is above its maximum (`minItems` and `maxItems`, `minLength` and `maxLength`, `{m,n}`

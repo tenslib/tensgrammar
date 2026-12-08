@@ -69,7 +69,7 @@ CI runs the same for each push and pull request.
 
 ## Licence
 
-Copyright (c) 2026 goldnode and contributors.
+Copyright (c) 2026 Nick Reynolds (goldnode) and contributors.
 
 Licensed under either of
 

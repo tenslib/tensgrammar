@@ -288,16 +288,26 @@ impl<'a> Reader<'a> {
         node
     }
 
+    // UPSTREAM llama.cpp a9d9b7e28652 common/json-schema.cpp build_node_impl
     fn node_at(&mut self, schema: &Value, path: &str) -> Fallible<Node> {
+        // A boolean schema, wherever a schema stands: true matches any value, as {} does; false matches nothing, which
+        // a grammar cannot say.
+        if let Value::Bool(any) = schema {
+            return if *any { Ok(Node::Any) } else { fail(path, "false schema is not supported") };
+        }
         if !schema.is_object() {
             return fail(path, "schema must be an object");
         }
         if let Some(reference) = schema.get("$ref") {
             return self.reference(reference, path);
         }
-        for key in ["oneOf", "anyOf"] {
-            if let Some(alternatives) = schema.get(key) {
-                return Ok(Node::AnyOf(self.alternatives(alternatives, &format!("{path}/{key}"))?));
+        // oneOf (or else anyOf) gives the alternatives, unless the schema has properties: then they are ignored, and
+        // the schema is read as its object of those properties (not as JSON Schema, which would apply both).
+        if schema.get("properties").is_none() {
+            for key in ["oneOf", "anyOf"] {
+                if let Some(alternatives) = schema.get(key) {
+                    return Ok(Node::AnyOf(self.alternatives(alternatives, &format!("{path}/{key}"))?));
+                }
             }
         }
         let kind = schema.get("type").filter(|kind| !kind.is_null());
