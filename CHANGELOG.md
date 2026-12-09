@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.5
+
+- `Matcher::next_chars`: the characters the text can go on with, where every reading's next element is a set of
+  single characters (a JSON schema's punctuation, a key's next letter, the optional white space beside them); and
+  `Matcher::forced`: the text that every continuation begins with. For proposing a reply's fixed parts to a model
+  for it to check, as a draft model's tokens are checked.
+
 ## 0.2.4
 
 - The JSON-schema converter takes a boolean schema wherever a schema may stand (a property, `items`, a member of

@@ -1075,6 +1075,65 @@ impl Matcher {
         self.stacks.iter().any(Vec::is_empty)
     }
 
+    /// The text that every continuation of what has come so far begins with, at most `most` characters: the
+    /// characters the grammar leaves no choice about, such as a JSON schema's keys and punctuation or the fixed parts
+    /// of a tool call. Empty where the next character is free, where the text could end here, after an unfinished
+    /// UTF-8 sequence, or where a reading's next element is a token. The matcher is not changed.
+    ///
+    /// A program can propose this text's tokens for a model to check, as it would a draft model's: they are what the
+    /// grammar would make it write anyway.
+    #[must_use]
+    pub fn forced(&self, most: usize) -> String {
+        let mut out = String::new();
+        let mut walk = self.clone();
+        while out.chars().count() < most {
+            match walk.next_chars().as_deref() {
+                Some(&[c]) => {
+                    walk.accept_code_point(c as u32);
+                    out.push(c);
+                }
+                _ => break,
+            }
+        }
+        out
+    }
+
+    /// The characters the text can go on with, when each reading's next element is a set of single characters: a
+    /// few to choose between, in order and once each (`{` then a space or `"`, as a JSON schema's grammar allows).
+    /// `None` where a reading may take a range, a negated set or any character, where the text could end here, after
+    /// an unfinished UTF-8 sequence, or where a reading's next element is a token. The matcher is not changed.
+    #[must_use]
+    pub fn next_chars(&self) -> Option<Vec<char>> {
+        if self.partial.remaining != 0 || self.stacks.is_empty() {
+            return None;
+        }
+        let mut out: Vec<char> = Vec::new();
+        for stack in &self.stacks {
+            let &top = stack.last()?;
+            let (rule, mut index) = top;
+            if !matches!(self.grammar.element(top).kind, Kind::Char) {
+                return None;
+            }
+            // Each element of the set: single characters only.
+            loop {
+                let element = self.grammar.element((rule, index));
+                if self.grammar.element((rule, index + 1)).kind == Kind::CharRngUpper {
+                    return None;
+                }
+                let c = char::from_u32(element.value)?;
+                if !out.contains(&c) {
+                    out.push(c);
+                }
+                index += 1;
+                if self.grammar.element((rule, index)).kind != Kind::CharAlt {
+                    break;
+                }
+            }
+        }
+        out.sort_unstable();
+        Some(out)
+    }
+
     /// Takes `text` character by character: text the grammar begins with that is already written, such as the part
     /// of a reply that the prompt holds.
     ///
@@ -1474,6 +1533,53 @@ mod tests {
         assert!(grammar("root ::= \"a\"{1,5000}").check(&"a".repeat(3000)).is_ok());
         assert!(grammar("root ::= x\nx ::= \"1\"\nx ::= \"2\"").check("2").is_ok());
         assert!(grammar("root ::= x\nx ::= \"1\"\nx ::= \"2\"").check("1").is_err());
+    }
+
+    /// The text a grammar leaves no choice about: up to a free character, a place where the text may end, or a
+    /// choice between readings; and through a JSON schema's fixed keys and punctuation.
+    #[test]
+    fn forced_text_is_what_every_reading_writes() {
+        let g = grammar("root ::= \"hello \" (\"world\" | \"there\") \"!\"");
+        let mut m = g.matcher();
+        assert_eq!(m.forced(100), "hello ");
+        assert_eq!(m.forced(3), "hel");
+        m.accept_text("hello w").unwrap();
+        assert_eq!(m.forced(100), "orld!", "the reading chosen, to the end");
+        m.accept_text("orld!").unwrap();
+        assert_eq!(m.forced(100), "", "the text may end here");
+        // A shared start of two alternatives is forced; their difference is not.
+        let g = grammar("root ::= \"ab\" (\"cd\" | \"ce\")");
+        assert_eq!(g.matcher().forced(100), "abc");
+        // A range, a negated set or any character is a choice.
+        assert_eq!(grammar("root ::= \"x\" [a-z]").matcher().forced(100), "x");
+        assert_eq!(grammar("root ::= \"x\" [^a] \"y\"").matcher().forced(100), "x");
+        assert_eq!(grammar("root ::= \"x\" . \"y\"").matcher().forced(100), "x");
+        assert_eq!(grammar("root ::= \"x\" [ab]").matcher().forced(100), "x");
+        // An optional part: the text may skip it, so nothing past it is forced.
+        assert_eq!(grammar("root ::= \"a\" \"b\"? \"c\"").matcher().forced(100), "a");
+        // A schema with two required properties in order: its keys and punctuation, up to each value.
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"location": {"type": "string"}, "unit": {"enum": ["celsius", "fahrenheit"]}},
+            "required": ["location", "unit"],
+            "additionalProperties": false
+        });
+        let g = Arc::new(Grammar::from_json_schema(&schema).unwrap().0);
+        let mut m = g.matcher();
+        // The schema's grammar allows a space after the brace: a choice of two, then the key forced.
+        assert_eq!(m.forced(100), "{");
+        m.accept_text("{").unwrap();
+        assert_eq!(m.next_chars(), Some(vec!['\n', ' ', '"']));
+        m.accept_text(" ").unwrap();
+        // White space may come before the colon too.
+        assert_eq!(m.forced(100), "\"location\"");
+        m.accept_text("\"location\": \"Paris\"").unwrap();
+        assert!(m.next_chars().is_some_and(|c| c.contains(&',')), "{:?}", m.next_chars());
+        m.accept_text(", ").unwrap();
+        assert_eq!(m.forced(100), "\"unit\"");
+        m.accept_text("\"unit\": ").unwrap();
+        assert_eq!(m.forced(100), "\"", "the enum's two values share their quote");
+        assert_eq!(grammar("root ::= [a-z]").matcher().next_chars(), None, "a range");
     }
 
     /// A model's tokens: whole code points, ones cut inside a UTF-8 sequence, token elements, and the end.
