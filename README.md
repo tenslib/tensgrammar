@@ -1,21 +1,19 @@
 # tensgrammar
 
-Grammars that hold a language model to a form. Write the form as a grammar in GBNF, or give a JSON schema, and
-tensgrammar tells you, at each step of generation, which tokens may come next; mask the rest and the model can only
-write text the grammar allows.
+Makes a language model stick to a format.
 
-One of the [tenslib](https://github.com/tenslib) libraries for running language models in Rust.
+Say you want "yes" or "no", or JSON that fits a schema. You write that down as a grammar, and at each step tensgrammar tells you which
+tokens the model may write next. Rule out the rest, and it can't write anything else.
 
-- **Grammars:** rules, literals, character classes, groups, repetitions (`* + ? {m,n}`) and tokens named by id or by
-  their text. A grammar that cannot work (a missing rule, left recursion, limits passed) is refused with a message
-  that says what and where.
-- **Matching:** a `Matcher` follows text a code point at a time, or a model's tokens, including tokens whose text
-  ends partway through a character. It answers whether a token may come next, masks a vocabulary's logits in one
-  call, and says when the text is complete.
-- **JSON schemas:** `json_schema` turns a schema into a grammar: types, objects with required and optional
-  properties, arrays and tuples, `enum` and `const`, `anyOf`/`oneOf`/`allOf`, `$ref`, integer bounds, string lengths,
-  patterns and formats (date, time, date-time, uuid).
-- **Small:** pure Rust, no `unsafe`, one dependency (serde_json).
+It's one of the [tenslib](https://github.com/tenslib) libraries, a spare time project I started to learn how language models work.
+It works on its own too.
+
+- **Grammars in GBNF:** rules, text, sets of characters, groups, repeats (`* + ? {m,n}`), and tokens by number or by their text.
+- **JSON schemas** turned into grammars for you: types, objects with required and optional properties, arrays and tuples, `enum`,
+  `const`, `anyOf`, `oneOf`, `allOf`, `$ref`, limits on integers, string lengths, patterns, and formats (date, time, date-time, uuid).
+- **Works with tokens as they really are,** including ones that stop halfway through a character.
+- **Says what's wrong:** a grammar that can't work is refused, with a message saying what and where.
+- **Small:** all Rust, no `unsafe` code, and it only needs serde_json.
 
 ```toml
 [dependencies]
@@ -38,34 +36,31 @@ let (grammar, _warnings) = Grammar::from_json_schema(&schema)?;
 assert!(Arc::new(grammar).check(r#"{"n": 42}"#).is_ok());
 ```
 
-For generation, make a `Vocabulary` from each token's text and the tokens that end a turn, then at each step call
-`Matcher::mask` on the logits (or `Matcher::allows` per token) and `Matcher::accept` with the token drawn. A grammar
-that names tokens by their text (`<think>`) needs the model's tokenizer to read them: anything that implements
-`TokenText`.
+## Using it with a model
 
-Errors are `tensgrammar::Error`: `Invalid` for text that is not a grammar or does not load, `Schema` for a JSON schema
-that cannot be converted, `NotAllowed` for text or a token the grammar does not allow. (`Grammar::check`, a yes or
-no, instead gives the position where the text stops fitting.)
+1. Make a `Vocabulary` from the text of each token, and say which tokens end a reply.
+2. At each step, call `Matcher::mask` on the model's scores. That rules out everything the grammar doesn't allow. (`Matcher::allows`
+   checks one token.)
+3. Pick a token, and tell the matcher with `Matcher::accept`.
 
-## Compatibility
+If your grammar names tokens by their text (`<think>`), it needs the model's tokenizer to look them up. Anything that implements
+`TokenText` will do.
 
-GBNF is a grammar notation for holding a language model's output to a form. tensgrammar gives the results of
-llama.cpp, where the notation began: a grammar allows the same text and the same tokens, and a JSON schema converts
-to the same grammar, so existing grammars and schemas work unchanged. NOTICE.md credits the code this follows.
+You can get three kinds of `tensgrammar::Error`: `Invalid` (that isn't a working grammar), `Schema` (that schema can't be converted),
+and `NotAllowed` (the grammar doesn't allow that text or token). `Grammar::check` is a plain yes or no, and gives the place where the
+text stops fitting.
 
-## Alternatives
+## Compared with others
 
-If you do not need GBNF or these exact results, [llguidance](https://github.com/guidance-ai/llguidance) is a mature
-Rust engine with its own Lark-style grammars, regular expressions and JSON schemas, and
-[XGrammar](https://github.com/mlc-ai/xgrammar) is a C++ engine with Rust bindings.
+GBNF comes from llama.cpp, and tensgrammar gives the same results: it allows the same text and tokens, and turns a JSON schema into
+the same grammar. So anything you've already written should work as it is. [NOTICE.md](NOTICE.md) credits the code it follows.
 
-## Checks
+If you don't need GBNF, two others are well worth a look. [llguidance](https://github.com/guidance-ai/llguidance) is a mature engine
+in Rust, and [XGrammar](https://github.com/mlc-ai/xgrammar) is in C++ with Rust bindings.
 
-```bash
-make check                       # formatting, clippy, docs and tests
-```
+## Working on it
 
-CI runs the same for each push and pull request.
+`make check` runs everything: formatting, clippy, docs and tests.
 
 ## Licence
 
